@@ -946,6 +946,8 @@ describe("claude accounts plugin", () => {
         "account_login_code",
         "account_login_cancel",
         "thread_advice",
+        "thread_bans_get",
+        "thread_ban_set",
         usageFetchMethod,
         usageListMethod,
       ].sort(),
@@ -25576,5 +25578,192 @@ describe("a turn the network refused, not its account (2026-11-13)", () => {
     await newProject(h);
     expect(h.envSet.map((e) => e.projectId)).toContain("proj-3");
     expect(messages(h, "info")).not.toContainEqual(expect.stringContaining("after its refusal"));
+  });
+});
+
+
+describe("accounts blocked in a thread", () => {
+  const FABLE = { settings: { preferredModel: "Fable" } };
+  const ON_MAIN = {
+    "proj-1": [
+      { name: ENV_VAR, note: ownNote("main"), secret: true, value: null },
+    ],
+  };
+  /** bb's checkpoint before a turn of `threadId`, with a model it names. */
+  function send(
+    h: Awaited<ReturnType<typeof host>>,
+    threadId: string,
+    projectId = "proj-1",
+    model: string | null = "claude-fable-5-1",
+  ) {
+    return h.harness.registrations.hooks["message.dispatch"]!(
+      makeMessageDispatchHookContext({
+        thread: thread({ id: threadId, projectId, status: "pending" }),
+        requestedExecution: { providerId: "claude-code", model },
+        attempt: "start-turn",
+      }),
+    );
+  }
+  const ban = (
+    h: Awaited<ReturnType<typeof host>>,
+    threadId: string,
+    account: string,
+  ) =>
+    h.harness.behavior.callRpc("thread_ban_set", {
+      threadId,
+      account,
+      banned: true,
+    }) as Promise<{ banned: string[] }>;
+  const allow = (
+    h: Awaited<ReturnType<typeof host>>,
+    threadId: string,
+    account: string,
+  ) =>
+    h.harness.behavior.callRpc("thread_ban_set", {
+      threadId,
+      account,
+      banned: false,
+    }) as Promise<{ banned: string[] }>;
+  const banned = (h: Awaited<ReturnType<typeof host>>, threadId: string) =>
+    h.harness.behavior.callRpc("thread_bans_get", { threadId }) as Promise<{
+      banned: string[];
+    }>;
+
+  it("round trips the accounts blocked for a thread and stores them under threadBans", async () => {
+    const h = await host(ALL_FREE);
+    dispose = () => h.harness.dispose();
+    expect(await banned(h, "thread-1")).toEqual({ banned: [] });
+    expect(await ban(h, "thread-1", "spare")).toEqual({ banned: ["spare"] });
+    expect(await banned(h, "thread-1")).toEqual({ banned: ["spare"] });
+    await vi.waitFor(async () =>
+      expect(await h.bb.storage.kv.get("threadBans")).toEqual({
+        "thread-1": ["spare"],
+      }),
+    );
+    expect(await allow(h, "thread-1", "spare")).toEqual({ banned: [] });
+    await vi.waitFor(async () =>
+      expect(await h.bb.storage.kv.get("threadBans")).toEqual({}),
+    );
+    // The other threads of the project are not touched.
+    expect(await banned(h, "thread-2")).toEqual({ banned: [] });
+  });
+
+  it("refuses an unknown account and the last account a thread would have left", async () => {
+    const h = await host(ALL_FREE);
+    dispose = () => h.harness.dispose();
+    await expect(ban(h, "thread-1", "nope")).rejects.toThrow(
+      "Unknown account: nope",
+    );
+    await ban(h, "thread-1", "spare");
+    await ban(h, "thread-1", "work");
+    await expect(ban(h, "thread-1", "main")).rejects.toThrow(
+      "At least one account must stay allowed in this thread",
+    );
+    expect(await banned(h, "thread-1")).toEqual({
+      banned: ["spare", "work"],
+    });
+  });
+
+  it("un-blocks the account a thread's menu picks, only for that thread", async () => {
+    const h = await host(ALL_FREE, { presetEnv: ON_MAIN });
+    dispose = () => h.harness.dispose();
+    await ban(h, "thread-1", "spare");
+    await ban(h, "thread-2", "spare");
+    await h.harness.behavior.callRpc("project_set_account", {
+      projectId: "proj-1",
+      account: "spare",
+      threadId: "thread-1",
+    });
+    expect(await banned(h, "thread-1")).toEqual({ banned: [] });
+    expect(await banned(h, "thread-2")).toEqual({ banned: ["spare"] });
+    expect(h.envSet.map((e) => e.value)).toEqual([`${ACCOUNTS}/spare`]);
+    await vi.waitFor(async () =>
+      expect(await h.bb.storage.kv.get("threadBans")).toEqual({
+        "thread-2": ["spare"],
+      }),
+    );
+  });
+
+  it("moves the project to an allowed account before the thread's turn starts", async () => {
+    const h = await host(
+      {
+        main: () => Response.json(payload(10, 40, 100)),
+        spare: () => Response.json(payload(10, 60, 20)),
+        work: () => Response.json(payload(5, 20, 30)),
+      },
+      { ...FABLE, presetEnv: ON_MAIN },
+    );
+    dispose = () => h.harness.dispose();
+    await ban(h, "thread-1", "main");
+    await h.harness.behavior.callRpc("accounts_refresh", null);
+    expect(await send(h, "thread-1")).toEqual({ action: "proceed" });
+    expect(h.envSet).toEqual([
+      {
+        projectId: "proj-1",
+        name: ENV_VAR,
+        value: `${ACCOUNTS}/work`,
+        note: ownNote("work"),
+      },
+    ]);
+  });
+
+  it("holds the thread's turn instead of starting it on the blocked account when no allowed account can run", async () => {
+    const h = await host(
+      {
+        main: () => Response.json(payload(10, 40, 100)),
+        spare: () => Response.json(payload(100, 20, 20)),
+        work: () => Response.json(payload(5, 20, 30)),
+      },
+      { ...FABLE, presetEnv: ON_MAIN },
+    );
+    dispose = () => h.harness.dispose();
+    await ban(h, "thread-1", "main");
+    await ban(h, "thread-1", "work");
+    await h.harness.behavior.callRpc("accounts_refresh", null);
+    const answer = await send(h, "thread-1");
+    expect(answer).toMatchObject({
+      action: "wait",
+      reason: expect.stringContaining("main is blocked in this thread"),
+    });
+    expect((answer as { reason: string }).reason).toContain("spare");
+    expect(h.envSet).toEqual([]);
+  });
+
+  it("waits for the only allowed account instead of switching on a limit", async () => {
+    const h = await host(ALL_FREE, { ...FABLE, presetEnv: ON_MAIN });
+    dispose = () => h.harness.dispose();
+    await ban(h, "thread-1", "spare");
+    await ban(h, "thread-1", "work");
+    await h.harness.behavior.callRpc("accounts_refresh", null);
+    const { errors } = await h.harness.behavior.emitThreadEvent(
+      "turn.failed",
+      failure({ threadId: "thread-1" }),
+    );
+    expect(errors).toEqual([]);
+    expect(h.envSet).toEqual([]);
+    expect(h.retries).toHaveLength(1);
+    expect(h.retries[0]!.sendAt).toBeGreaterThan(NOW);
+    expect(h.retries[0]!.reason).toContain("main");
+  });
+
+  it("leaves another thread of the same project free to switch on a limit", async () => {
+    const h = await host(ALL_FREE, { ...FABLE, presetEnv: ON_MAIN });
+    dispose = () => h.harness.dispose();
+    await ban(h, "thread-1", "spare");
+    await ban(h, "thread-1", "work");
+    await h.harness.behavior.callRpc("accounts_refresh", null);
+    const { errors } = await h.harness.behavior.emitThreadEvent(
+      "turn.failed",
+      failure({ threadId: "thread-2" }),
+    );
+    expect(errors).toEqual([]);
+    expect(h.envSet).toEqual([
+      {
+        projectId: "proj-1",
+        name: ENV_VAR,
+        value: `${ACCOUNTS}/work`,
+        note: ownNote("work"),
+      },
+    ]);
   });
 });

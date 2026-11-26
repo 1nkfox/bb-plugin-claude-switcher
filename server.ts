@@ -386,6 +386,8 @@ const KV_HANDLED_PROJECTS = "handled-projects";
 const KV_ADVICE = "advice-bases";
 /** The account each project was put on by hand (see pins), by project. */
 const KV_PINS = "pins";
+/** The accounts blocked for one thread (see threadBans), by thread. */
+const KV_THREAD_BANS = "threadBans";
 /** A stored basis of a banner (see adviceBasis). */
 const storedBasisSchema = z.object({
   projectId: z.string(),
@@ -568,7 +570,11 @@ export const rpcContract = defineRpcContract({
   },
   accounts_refresh: { input: z.null(), output: stateSchema },
   project_set_account: {
-    input: z.object({ projectId: z.string(), account: z.string().nullable() }),
+    input: z.object({
+      projectId: z.string(),
+      account: z.string().nullable(),
+      threadId: z.string().optional(),
+    }),
     output: stateSchema,
   },
   /** Log an account in from bb: a new directory under the accounts dir, or a listed account without a login. */
@@ -586,6 +592,20 @@ export const rpcContract = defineRpcContract({
   thread_advice: {
     input: z.object({ threadId: z.string() }),
     output: z.object({ text: z.string().nullable() }),
+  },
+  /** The accounts blocked for this thread, among the ones discovered. */
+  thread_bans_get: {
+    input: z.object({ threadId: z.string() }),
+    output: z.object({ banned: z.array(z.string()) }),
+  },
+  /** Blocks or allows an account for this thread; at least one must stay allowed. */
+  thread_ban_set: {
+    input: z.object({
+      threadId: z.string(),
+      account: z.string(),
+      banned: z.boolean(),
+    }),
+    output: z.object({ banned: z.array(z.string()) }),
   },
 });
 
@@ -2210,6 +2230,59 @@ export async function createPlugin(bb: BbPluginApi, deps: PluginDeps) {
       }
     });
   }
+  /**
+   * The accounts blocked for each thread (Aitor: a thread may be kept off
+   * an account without affecting its project's other threads). Every thread
+   * without an entry allows every account.
+   */
+  const threadBans = new Map<string, Set<string>>();
+  try {
+    const parsed = z
+      .record(z.string(), z.array(z.string()))
+      .safeParse(await bb.storage.kv.get<unknown>(KV_THREAD_BANS));
+    if (parsed.success)
+      for (const [threadId, names] of Object.entries(parsed.data))
+        if (names.length > 0) threadBans.set(threadId, new Set(names));
+  } catch (error) {
+    bb.log.warn(
+      `could not read the accounts blocked by thread; every account is allowed until a reload: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  let threadBansWrites: Promise<void> = Promise.resolve();
+  function storeThreadBans(): void {
+    // A thread with no blocked account is no entry at all.
+    for (const [threadId, names] of threadBans)
+      if (names.size === 0) threadBans.delete(threadId);
+    const snapshot = Object.fromEntries(
+      [...threadBans].map(([threadId, names]) => [threadId, [...names]]),
+    );
+    threadBansWrites = threadBansWrites.then(async () => {
+      try {
+        await bb.storage.kv.set(KV_THREAD_BANS, snapshot);
+      } catch (error) {
+        bb.log.warn(
+          `could not store the accounts blocked by thread: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    });
+  }
+  /** Whether `name` is blocked for `threadId` (every account when the thread is unknown). */
+  function bannedIn(threadId: string | undefined, name: string): boolean {
+    return threadId !== undefined && threadBans.get(threadId)?.has(name) === true;
+  }
+  /** The accounts as `measured`, those blocked for the thread marked blocked (see bannedIn). */
+  function threadBlocked<A extends AccountUsage>(
+    measured: A[],
+    threadId: string | undefined,
+  ): A[] {
+    if (threadId === undefined || (threadBans.get(threadId)?.size ?? 0) === 0)
+      return measured;
+    return measured.map((a) => {
+      if (!bannedIn(threadId, a.name)) return a;
+      const { unknown: _, ...known } = a;
+      return { ...known, blocked: true } as A;
+    });
+  }
   // The model of each project's latest turn (see projectModel). Not read:
   // nothing is written over what it holds, for a later load to find.
   let storedProjectModels: Record<string, string> = {};
@@ -3568,7 +3641,20 @@ export async function createPlugin(bb: BbPluginApi, deps: PluginDeps) {
       await refreshByHand();
       return state();
     },
-    async project_set_account({ projectId, account }) {
+    async project_set_account({ projectId, account, threadId }) {
+      // A pick made from a thread's menu un-blocks that account for that
+      // thread before anything else: it is the user asking for it here.
+      if (threadId !== undefined) {
+        const picked = account ?? current.defaultAccountName;
+        const blocked = threadBans.get(threadId);
+        if (blocked?.delete(picked) === true) {
+          if (blocked.size === 0) threadBans.delete(threadId);
+          storeThreadBans();
+          bb.log.info(
+            `thread ${threadId}: account ${picked} allowed in this thread by its pick`,
+          );
+        }
+      }
       await pickAccount(projectId, (discovered) =>
         account === null ? null : discovered(account),
       );
@@ -3596,6 +3682,34 @@ export async function createPlugin(bb: BbPluginApi, deps: PluginDeps) {
     },
     async thread_advice({ threadId }) {
       return { text: shownAdvice.get(threadId) ?? null };
+    },
+    async thread_bans_get({ threadId }) {
+      if (accounts.length === 0) await discover();
+      const found = new Set(accounts.map((a) => a.name));
+      return {
+        banned: [...(threadBans.get(threadId) ?? [])]
+          .filter((name) => found.has(name))
+          .sort(),
+      };
+    },
+    async thread_ban_set({ threadId, account, banned }) {
+      const found = await discover();
+      if (!found.some((a) => a.name === account))
+        throw new Error(`Unknown account: ${account}`);
+      const next = new Set(threadBans.get(threadId) ?? []);
+      if (banned) next.add(account);
+      else next.delete(account);
+      if (banned && found.every((a) => next.has(a.name)))
+        throw new Error("At least one account must stay allowed in this thread");
+      if (next.size === 0) threadBans.delete(threadId);
+      else threadBans.set(threadId, next);
+      storeThreadBans();
+      bb.log.info(
+        `thread ${threadId}: account ${account} ${banned ? "blocked" : "allowed"} in this thread by hand`,
+      );
+      return {
+        banned: [...next].filter((name) => found.some((a) => a.name === name)).sort(),
+      };
     },
   });
 
@@ -4566,7 +4680,10 @@ export async function createPlugin(bb: BbPluginApi, deps: PluginDeps) {
     const now = deps.now();
     const decision = decideAhead({
       currentAccount: fromName,
-      accounts: aheadTargets(projectId, fromName, model, now),
+      accounts: threadBlocked(
+        aheadTargets(projectId, fromName, model, now),
+        thread.id,
+      ),
       preferredModel: model,
       ...reserveOf(projectId),
       threshold,
@@ -5498,7 +5615,7 @@ export async function createPlugin(bb: BbPluginApi, deps: PluginDeps) {
     const own = threadId === undefined ? null : seats.seatOf(threadId);
     return {
       isNew: false,
-      accounts: measured,
+      accounts: threadBlocked(measured, threadId),
       preferredModel: model,
       ...reserveFor(threadId, now, projectId),
       // An account whose mark stands for the model is no destination (Astra
@@ -5553,10 +5670,15 @@ export async function createPlugin(bb: BbPluginApi, deps: PluginDeps) {
     };
   }
   /** The accounts other than `name` that could take a turn in `model` now: a free seat no queue is ahead for, and the reserve spared. */
-  function freeElsewhere(name: string, model: string, projectId?: string): string[] {
+  function freeElsewhere(
+    name: string,
+    model: string,
+    projectId?: string,
+    threadId?: string,
+  ): string[] {
     const now = deps.now();
     return measuredAccounts(model)
-      .filter((a) => a.name !== name)
+      .filter((a) => a.name !== name && !bannedIn(threadId, a.name))
       .map((a) => settle(a, now))
       .filter(
         (a) =>
@@ -5572,13 +5694,21 @@ export async function createPlugin(bb: BbPluginApi, deps: PluginDeps) {
    * The best account other than `name` that can run `model` now, its seats
    * aside and without spending the reserve; null when none can.
    */
-  function otherThatRuns(name: string, model: string, projectId?: string): string | null {
+  function otherThatRuns(
+    name: string,
+    model: string,
+    projectId?: string,
+    threadId?: string,
+  ): string | null {
     const now = deps.now();
     const options = { preferredModel: model, ...reserveOf(projectId) };
     // Nor one a session lost keeps from the project: its turn would wait in
-    // that queue for a move no placement makes (sin-login 2026-11-10).
+    // that queue for a move no placement makes (sin-login 2026-11-10). A
+    // thread's own blocks are no destination either.
     const measured = measuredAccounts(model).filter(
-      (a) => projectId === undefined || sessionLostOn(a.name, projectId) === null,
+      (a) =>
+        (projectId === undefined || sessionLostOn(a.name, projectId) === null) &&
+        !bannedIn(threadId, a.name),
     );
     return (
       chooseAccount(
@@ -5590,7 +5720,9 @@ export async function createPlugin(bb: BbPluginApi, deps: PluginDeps) {
         ? chooseAccount(
             unreadTeamSeats({
               accounts: measured,
-              unreadTeams: unreadTeams(model),
+              unreadTeams: unreadTeams(model).filter(
+                (n) => !bannedIn(threadId, n),
+              ),
               currentAccount: name,
               now,
             }),
@@ -5605,7 +5737,12 @@ export async function createPlugin(bb: BbPluginApi, deps: PluginDeps) {
    * another account can: it waits and is placed again, rather than start
    * where it fails (a pick by hand that crossed its placement).
    */
-  function blockedOff(name: string, model: string, projectId?: string): boolean {
+  function blockedOff(
+    name: string,
+    model: string,
+    projectId?: string,
+    threadId?: string,
+  ): boolean {
     const usage = measuredAccounts(model).find((a) => a.name === name);
     if (usage === undefined || usage.unknown === true) return false;
     const settled = settle(usage, deps.now());
@@ -5613,7 +5750,7 @@ export async function createPlugin(bb: BbPluginApi, deps: PluginDeps) {
     // placement (Astra r8 medium 1).
     if (limitedUntil(name, model, projectId) === null && isUsable(settled) && canRunModel(settled, model))
       return false;
-    return otherThatRuns(name, model, projectId) !== null;
+    return otherThatRuns(name, model, projectId, threadId) !== null;
   }
   /**
    * With nothing measured of `name`, its login still says what it is: a Max
@@ -5796,7 +5933,7 @@ export async function createPlugin(bb: BbPluginApi, deps: PluginDeps) {
     const input: PlacementInput = {
       ...placementOf(projectId, model, now, isBackground(thread), thread.id),
       unreadKeepsReserve,
-      unreadTeams: unreadTeams(model),
+      unreadTeams: unreadTeams(model).filter((n) => !bannedIn(thread.id, n)),
       currentAccount: fromName,
       currentLoggedOut: unconfirmed(fromName),
       ...(seatsFull
@@ -5869,13 +6006,43 @@ export async function createPlugin(bb: BbPluginApi, deps: PluginDeps) {
       // to fail. With none able to run it, it starts: the failure is what
       // tells the user and applies the longest wait (revisión 2026-11-04).
       else if (decision.why === "current-blocked") {
-        const other = otherThatRuns(fromName, model, projectId);
+        const other = otherThatRuns(fromName, model, projectId, thread.id);
         if (other !== null)
           turn.held = {
             sendAt: now + SEAT_RECHECK_MS,
             reason: `Waiting for a free seat for ${model} on ${other}: ${fromName} ${whyOut(fromName, model, projectId)}`,
             seatOn: other,
             seatWhy: `${model}: ${fromName} ${whyOut(fromName, model, projectId)}`,
+          };
+      }
+      // A thread kept off the account its project sits on never starts
+      // there: it waits for an allowed account, or for the account itself
+      // when it is the only one allowed in this thread.
+      if (
+        when === "before" &&
+        turn.tick !== true &&
+        bannedIn(thread.id, fromName)
+      ) {
+        const free = reserveWait(input);
+        if (free === null)
+          turn.held = {
+            sendAt: now + RESERVE_RECHECK_MS,
+            reason: `Waiting for an account allowed in this thread: ${fromName} is blocked here`,
+          };
+        else if (free.at <= now)
+          turn.held = {
+            sendAt: now + SEAT_RECHECK_MS,
+            reason: `Waiting for a free seat on ${free.account}: ${fromName} is blocked in this thread`,
+            seatOn: free.account,
+            seatWhy: `${model}: ${fromName} is blocked in this thread`,
+          };
+        else
+          turn.held = {
+            sendAt: Math.min(
+              free.at + RESET_BUFFER_MS,
+              now + RESERVE_RECHECK_MS,
+            ),
+            reason: `Waiting for ${free.account}, free from ${isoInZone(free.at).slice(0, 16).replace("T", " ")}: ${fromName} is blocked in this thread`,
           };
       }
       return { account: fromName, byDefault: !from.owned, writes };
@@ -6389,7 +6556,12 @@ export async function createPlugin(bb: BbPluginApi, deps: PluginDeps) {
         account = read.account ?? current.defaultAccountName;
       }
       const modelo = modelFamily(held.model) ?? current.preferredModel;
-      const free = freeElsewhere(account, modelo, known.projectId);
+      const free = freeElsewhere(
+        account,
+        modelo,
+        known.projectId,
+        held.threadId,
+      );
       if (free.length === 0) continue;
       // Not one a usage limit's mark keeps from the model, nor a session
       // lost on one of the project's machines (limitedUntil has both): the
@@ -6604,7 +6776,7 @@ export async function createPlugin(bb: BbPluginApi, deps: PluginDeps) {
         model !== null &&
         at !== null &&
         at.account !== null &&
-        blockedOff(at.account, model, thread.projectId)
+        blockedOff(at.account, model, thread.projectId, thread.id)
       ) {
         const waited = blockedWaits.get(thread.id) ?? 0;
         if (waited < BLOCKED_WAITS) {
@@ -7319,7 +7491,10 @@ export async function createPlugin(bb: BbPluginApi, deps: PluginDeps) {
       // An account a session lost keeps from the project runs nothing of it,
       // also judged from the log (stuck), where no mark applies (sin-login
       // 2026-11-10).
-      accounts: sessionBlocked(measuredAccounts(model), projectId),
+      accounts: threadBlocked(
+        sessionBlocked(measuredAccounts(model), projectId),
+        event.threadId,
+      ),
       preferredModel: model,
       ...reserveOf(),
       noTeamTakes: (m: string, ruledOut: string | null) => noTeamTakes(m, undefined, ruledOut, projectId),
@@ -7978,13 +8153,14 @@ export async function createPlugin(bb: BbPluginApi, deps: PluginDeps) {
     if (from.external || !current.autoSwitch) return;
     const fromName = from.account ?? current.defaultAccountName;
     const now = deps.now();
-    const measured = measuredAccounts(model);
+    const measured = threadBlocked(measuredAccounts(model), threadId);
     const here = measured.find((a) => a.name === fromName);
     // Known unable to run anything, measured or not: no login, or a refusal
     // within its veto.
     const noLogin =
       collector.get(fromName)?.problem?.kind === "unauthenticated";
     if (
+      !bannedIn(threadId, fromName) &&
       !noLogin &&
       !refusing(fromName) &&
       // Its read lags the 429 it marked: no account to keep the wait on by
@@ -8033,7 +8209,12 @@ export async function createPlugin(bb: BbPluginApi, deps: PluginDeps) {
     const to =
       chooseAccount(
         measured
-          .filter((a) => a.name !== fromName && limitedUntil(a.name, model, projectId) === null)
+          .filter(
+            (a) =>
+              a.name !== fromName &&
+              !bannedIn(threadId, a.name) &&
+              limitedUntil(a.name, model, projectId) === null,
+          )
           .map((a) => settle(a, now)),
         {
           preferredModel: model,

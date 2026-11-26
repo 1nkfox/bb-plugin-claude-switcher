@@ -187,8 +187,14 @@ function useAccounts() {
     refetch,
     readProject,
     refresh: () => run(() => rpc.call("accounts_refresh", null)),
-    setProjectAccount: (projectId: string, account: string | null) =>
-      run(() => rpc.call("project_set_account", { projectId, account })),
+    setProjectAccount: (projectId: string, account: string | null, threadId?: string) =>
+      run(() =>
+        rpc.call("project_set_account", {
+          projectId,
+          account,
+          ...(threadId === undefined ? {} : { threadId }),
+        }),
+      ),
     startLogin: (name: string) =>
       run(() => rpc.call("account_login_start", { name })),
     sendCode: (code: string) =>
@@ -234,6 +240,28 @@ const STATE_ICON: Record<PanelState, ReactNode> = {
     </>
   ),
 };
+
+/** A blocked account: the no-entry sign used by the thread menu's toggle. */
+function BanGlyph({ on, className }: { on: boolean; className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.8}
+      strokeLinecap="round"
+      aria-hidden
+      className={cn(
+        "size-3.5 shrink-0",
+        on ? "text-destructive" : "text-muted-foreground opacity-40",
+        className,
+      )}
+    >
+      <circle cx="8" cy="8" r="5.5" />
+      <path d="M4.1 4.1l7.8 7.8" />
+    </svg>
+  );
+}
 
 export function StateIcon({ state, className }: { state: PanelState; className?: string }) {
   return (
@@ -899,6 +927,7 @@ function ThreadAccount({
   if (claudeThread !== threadId) return null;
   return (
     <ThreadAccountMenu
+      threadId={threadId}
       projectId={projectId}
       isCompactViewport={isCompactViewport}
     />
@@ -928,11 +957,14 @@ export function ThreadAccountCard({ row, forecast }: { row: PanelRow; forecast: 
 }
 
 function ThreadAccountMenu({
+  threadId,
   projectId,
   isCompactViewport,
   newThread = false,
   focusComposer,
 }: {
+  /** The thread whose own block list this menu edits; absent in the composer. */
+  threadId?: string;
   projectId: string;
   isCompactViewport: boolean;
   /** Puts the caret back in the draft once the menu closes. */
@@ -952,6 +984,35 @@ function ThreadAccountMenu({
   } = useAccounts();
   const lang = useLang();
   const helpId = useId();
+  const rpc = useRpc<typeof rpcContract>();
+  const [banned, setBanned] = useState<string[]>([]);
+  const [banBusy, setBanBusy] = useState(false);
+  const [banError, setBanError] = useState<string | null>(null);
+  // The thread this menu shows now: an answer about another one is dropped.
+  const shownThreadId = useRef(threadId);
+  useEffect(() => {
+    shownThreadId.current = threadId;
+  }, [threadId]);
+  const reloadBans = useCallback(() => {
+    if (threadId === undefined) return;
+    const asked = threadId;
+    setBanError(null);
+    rpc.call("thread_bans_get", { threadId }).then(
+      ({ banned }) => {
+        if (shownThreadId.current !== asked) return;
+        setBanned(banned);
+      },
+      (cause) => {
+        if (shownThreadId.current !== asked) return;
+        setBanError(cause instanceof Error ? cause.message : String(cause));
+      },
+    );
+  }, [rpc, threadId]);
+  useEffect(() => {
+    setBanned([]);
+    setBanError(null);
+    reloadBans();
+  }, [reloadBans]);
   // A project made a moment ago can be missing from the list the views
   // share: asked for by name, and again after a failed read (bb busy).
   const missing =
@@ -976,8 +1037,34 @@ function ThreadAccountMenu({
   const toValue = (account: string) =>
     account === state.defaultAccountName ? null : account;
   const keepsHelp = newThread && state.autoSwitch && !status.external;
+  const allowedCount = state.accounts.filter(
+    (account) => !banned.includes(account.name),
+  ).length;
+  const toggle = async (account: string, banned: boolean) => {
+    if (threadId === undefined) return;
+    const asked = threadId;
+    setBanBusy(true);
+    setBanError(null);
+    try {
+      const answer = await rpc.call("thread_ban_set", {
+        threadId,
+        account,
+        banned,
+      });
+      if (shownThreadId.current === asked) setBanned(answer.banned);
+    } catch (cause) {
+      if (shownThreadId.current === asked)
+        setBanError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      if (shownThreadId.current === asked) setBanBusy(false);
+    }
+  };
   return (
-    <DropdownMenu>
+    <DropdownMenu
+      onOpenChange={(open) => {
+        if (open) reloadBans();
+      }}
+    >
       <DropdownMenuTrigger asChild>
         <Button
           type="button"
@@ -988,8 +1075,8 @@ function ThreadAccountMenu({
           aria-label={`Claude account: ${name}${
             row === null ? "" : `, ${row.word}, ${threadLine(row)}`
           }${newThread && status.canSwitch ? `, best: ${status.best}` : ""}${
-            error === null ? "" : ", the last change failed"
-          }`}
+            banned.length === 0 ? "" : `, ${banned.length} blocked in this thread`
+          }${error === null ? "" : ", the last change failed"}`}
         >
           {row === null ? (
             <span aria-hidden className="size-2 shrink-0 rounded-full bg-muted-foreground" />
@@ -999,6 +1086,9 @@ function ThreadAccountMenu({
           {isCompactViewport ? null : (
             <span className="max-w-32 truncate">{name}</span>
           )}
+          {!isCompactViewport && banned.length > 0 ? (
+            <BanGlyph on className="size-3" />
+          ) : null}
           {newThread && status.canSwitch && !isCompactViewport ? (
             <span className="max-w-32 truncate text-muted-foreground">
               · best: {status.best}
@@ -1047,6 +1137,12 @@ function ThreadAccountMenu({
         <DropdownMenuLabel className="text-xs font-normal text-muted-foreground">
           Claude account for this project, used by all its threads from their
           next turn
+          {threadId === undefined ? null : (
+            <span className="block">
+              The ⊘ button blocks an account for this thread only: automatic
+              switching never moves this thread there.
+            </span>
+          )}
           {keepsHelp ? (
             <span id={helpId} className="block">
               Pick one, even the current one, before you send to keep it:
@@ -1055,13 +1151,20 @@ function ThreadAccountMenu({
             </span>
           ) : null}
         </DropdownMenuLabel>
-        {status.canSwitch && status.best !== null ? (
+        {status.canSwitch &&
+        status.best !== null &&
+        !banned.includes(status.best) ? (
           <>
             <DropdownMenuItem
               disabled={busy}
-              onSelect={() =>
-                setProjectAccount(projectId, toValue(status.best!))
-              }
+              onSelect={() => {
+                const pick = setProjectAccount(
+                  projectId,
+                  toValue(status.best!),
+                  threadId,
+                );
+                if (threadId !== undefined) void pick.then(reloadBans);
+              }}
             >
               <Icon name="Repeat" className="size-3.5" />
               Switch now to {status.best}
@@ -1077,39 +1180,73 @@ function ThreadAccountMenu({
           // Plain items marked as radios: the registry's radio group renders
           // nothing in the compact drawer, which would leave nothing to pick.
           <DropdownMenuGroup aria-label="Accounts">
-            {state.accounts.map((account) => (
-              <DropdownMenuItem
-                key={account.name}
-                role="menuitemradio"
-                aria-checked={account.name === status.account}
-                disabled={busy}
-                onSelect={() => {
-                  if (
-                    !busy &&
-                    picksOnSelect(account.name, status.account, newThread)
-                  )
-                    setProjectAccount(projectId, toValue(account.name));
-                }}
-              >
-                {account.name === status.account ? (
-                  <Icon name="Check" className="size-4 shrink-0" />
-                ) : (
-                  <span aria-hidden className="size-4 shrink-0" />
-                )}
-                <span className="flex min-w-0 flex-col">
-                  <span className="truncate">
-                    {account.name}
-                    {account.name === status.best ? " · best now" : ""}
-                  </span>
-                  <AccountLine row={rowOf(state, account, lang, now)} />
-                </span>
-              </DropdownMenuItem>
-            ))}
+            {state.accounts.map((account) => {
+              const isBanned = banned.includes(account.name);
+              return (
+                <div key={account.name} className="flex items-stretch gap-0.5">
+                  <DropdownMenuItem
+                    role="menuitemradio"
+                    aria-checked={account.name === status.account}
+                    disabled={busy}
+                    className="min-w-0 flex-1"
+                    onSelect={() => {
+                      if (
+                        !busy &&
+                        picksOnSelect(account.name, status.account, newThread)
+                      ) {
+                        const pick = setProjectAccount(projectId, toValue(account.name), threadId);
+                        if (threadId !== undefined) void pick.then(reloadBans);
+                      }
+                    }}
+                  >
+                    {account.name === status.account ? (
+                      <Icon name="Check" className="size-4 shrink-0" />
+                    ) : (
+                      <span aria-hidden className="size-4 shrink-0" />
+                    )}
+                    <span className="flex min-w-0 flex-col">
+                      <span
+                        className={cn(
+                          "truncate",
+                          isBanned && "line-through text-muted-foreground",
+                        )}
+                      >
+                        {account.name}
+                        {account.name === status.best ? " · best now" : ""}
+                        {isBanned ? " · blocked here" : ""}
+                      </span>
+                      <AccountLine row={rowOf(state, account, lang, now)} />
+                    </span>
+                  </DropdownMenuItem>
+                  {threadId === undefined ? null : (
+                    <DropdownMenuItem
+                      role="menuitemcheckbox"
+                      aria-checked={!isBanned}
+                      aria-label={`${isBanned ? "Allow" : "Block"} ${account.name} in this thread`}
+                      title={`${isBanned ? "Allow" : "Block"} ${account.name} in this thread`}
+                      className="w-7 shrink-0 justify-center px-0"
+                      disabled={busy || banBusy || (!isBanned && allowedCount <= 1)}
+                      onSelect={(event) => {
+                        event.preventDefault();
+                        void toggle(account.name, !isBanned);
+                      }}
+                    >
+                      <BanGlyph on={isBanned} />
+                    </DropdownMenuItem>
+                  )}
+                </div>
+              );
+            })}
           </DropdownMenuGroup>
         )}
         {error === null ? null : (
           <DropdownMenuLabel className="text-xs font-normal text-destructive">
             {error}
+          </DropdownMenuLabel>
+        )}
+        {banError === null ? null : (
+          <DropdownMenuLabel className="text-xs font-normal text-destructive">
+            {banError}
           </DropdownMenuLabel>
         )}
       </DropdownMenuContent>

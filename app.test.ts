@@ -92,6 +92,51 @@ describe("the new-thread account control", () => {
   });
 });
 
+// Thread bans: no DOM tests here either, so these guard the header menu's
+// wiring to the server's thread_bans_get / thread_ban_set contract.
+describe("blocking accounts in a thread", () => {
+  it("loads and toggles a thread's blocked accounts from its header menu", async () => {
+    const source = await readFile(new URL("./app.tsx", import.meta.url), "utf8");
+    const code = source.replace(/\r\n/g, "\n");
+    // Read on mount and whenever the menu opens.
+    expect(code).toContain('rpc.call("thread_bans_get", { threadId })');
+    expect(code).toContain("onOpenChange={(open) => {");
+    expect(code).toContain("if (open) reloadBans();");
+    // The toggle is a sibling of the account item: never a button in a button.
+    expect(code).toContain('rpc.call("thread_ban_set", {\n        threadId,\n        account,\n        banned,\n      })');
+    expect(code).toContain('role="menuitemcheckbox"');
+    const start = code.indexOf('role="menuitemcheckbox"');
+    const toggleItem = code.slice(start, code.indexOf("</DropdownMenuItem>", start));
+    expect(toggleItem).toContain("event.preventDefault();");
+    expect(toggleItem).toContain("void toggle(account.name, !isBanned);");
+    expect(toggleItem).toContain("disabled={busy || banBusy || (!isBanned && allowedCount <= 1)}");
+  });
+
+  it("gives the header menu its thread, but leaves the new-thread composer without one", async () => {
+    const source = await readFile(new URL("./app.tsx", import.meta.url), "utf8");
+    const header = source.slice(
+      source.indexOf("function ThreadAccount("),
+      source.indexOf("function ThreadAccountCard"),
+    );
+    expect(header).toContain("<ThreadAccountMenu");
+    expect(header).toContain("threadId={threadId}");
+    const composer = source.slice(
+      source.indexOf("function NewThreadAccount"),
+      source.indexOf("function ThreadAdvice"),
+    );
+    expect(composer).not.toContain("threadId");
+  });
+
+  it("passes the thread with a manual pick, so the server un-blocks that account", async () => {
+    const source = await readFile(new URL("./app.tsx", import.meta.url), "utf8");
+    const code = source.replace(/\r\n/g, "\n");
+    expect(code).toContain('rpc.call("project_set_account", {');
+    expect(code).toContain("...(threadId === undefined ? {} : { threadId })");
+    expect(code).toContain("setProjectAccount(projectId, toValue(account.name), threadId)");
+    expect(code).toContain("if (threadId !== undefined) void pick.then(reloadBans);");
+  });
+});
+
 // The host hands setup() an `app` whose slots are functions; a host that
 // predates (or drops) an experimental slot simply lacks that member.
 async function register(slotNames: string[], withComposer = false) {
